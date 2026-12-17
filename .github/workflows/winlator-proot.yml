@@ -1,1 +1,77 @@
+name: Winlator PRoot
 
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: Recuperer le code de Winlator 11.3
+        run: |
+          git init -q .
+          git remote add origin https://github.com/brunodev85/winlator-app
+          git fetch -q --depth 1 origin dce5d3f6486ad36981ec0d74e780f99e5a0a4530
+          git checkout -q FETCH_HEAD
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Installer les outils Android
+        run: |
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;24.0.8215888" "cmake;3.22.1" "platforms;android-35" > /dev/null
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq patchelf
+
+      - name: Ajouter PRoot (paquets Termux)
+        run: |
+          set -euo pipefail
+          BASE=https://packages.termux.dev/apt/termux-main
+          curl -fsSL "$BASE/dists/stable/main/binary-aarch64/Packages" -o /tmp/Packages
+          mkdir -p /tmp/termux
+          for p in proot libtalloc libandroid-shmem; do
+            f=$(awk -v p="$p" '$1=="Package:"{ok=($2==p)} ok && $1=="Filename:"{print $2; exit}' /tmp/Packages)
+            curl -fsSL "$BASE/$f" -o "/tmp/$p.deb"
+            dpkg-deb -x "/tmp/$p.deb" /tmp/termux
+          done
+          U=/tmp/termux/data/data/com.termux/files/usr
+          J=app/src/main/jniLibs/arm64-v8a
+          cp "$U/bin/proot" "$J/libproot.so"
+          cp "$U/libexec/proot/loader" "$J/libproot-loader.so"
+          if [ -f "$U/libexec/proot/loader32" ]; then cp "$U/libexec/proot/loader32" "$J/libproot-loader32.so"; fi
+          cp -L "$U/lib/libtalloc.so.2" "$J/libtalloc.so"
+          cp -L "$U/lib/libandroid-shmem.so" "$J/libandroid-shmem.so"
+          patchelf --set-soname libtalloc.so "$J/libtalloc.so"
+          patchelf --replace-needed libtalloc.so.2 libtalloc.so "$J/libproot.so"
+
+      - name: Modifier le lancement pour passer par PRoot
+        run: |
+          cat > /tmp/patch.py <<'PY'
+          p = "app/src/main/java/com/winlator/xenvironment/components/GuestProgramLauncherComponent.java"
+          s = open(p, encoding="utf-8").read()
+          old = 'String command = rootDir+"/usr/local/bin/box64 "+guestExecutable;'
+          new = '''String libDir = environment.getContext().getApplicationInfo().nativeLibraryDir;
+                  String guestLibPath = envVars.get("LD_LIBRARY_PATH");
+                  envVars.put("LD_LIBRARY_PATH", libDir);
+                  envVars.put("PROOT_TMP_DIR", rootDir+"/tmp");
+                  envVars.put("PROOT_LOADER", libDir+"/libproot-loader.so");
+                  if (new File(libDir, "libproot-loader32.so").exists()) envVars.put("PROOT_LOADER_32", libDir+"/libproot-loader32.so");
+
+                  String command = libDir+"/libproot.so --kill-on-exit /system/bin/env LD_LIBRARY_PATH="+guestLibPath+" "+rootDir+"/usr/local/bin/box64 "+guestExecutable;'''
+          assert s.count(old) == 1, "Le code de Winlator a change"
+          open(p, "w", encoding="utf-8").write(s.replace(old, new))
+          PY
+          python3 /tmp/patch.py
+
+      - name: Fabriquer l'application
+        run: |
+          chmod +x gradlew
+          ./gradlew assembleDebug --no-daemon
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Winlator-PRoot-APK
+          path: app/build/outputs/apk/debug/*.apk
